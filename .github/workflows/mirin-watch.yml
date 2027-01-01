@@ -1,0 +1,64 @@
+# みりん（Discord bot）が返事をしているか5分おきに確かめ、止まっていたら立て直す。
+# 使う秘密の値（Settings → Secrets and variables → Actions）
+#   MIRIN_URL          みりんのURL
+#   RENDER_DEPLOY_HOOK Render の Deploy Hook のURL（だれにも見せない）
+name: みりんの見張り
+
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      restart:
+        description: '動いていても立て直す（動作確認用）'
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+
+# 立て直している間に、次の見張りが重ならないようにする
+concurrency: mirin-watch
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MIRIN_URL: ${{ secrets.MIRIN_URL }}
+      HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      FORCE: ${{ inputs.restart }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: 確認と立て直し
+        run: |
+          [ -n "$MIRIN_URL" ] && [ -n "$HOOK" ] || { echo "::error::秘密の値（MIRIN_URL と RENDER_DEPLOY_HOOK）を登録してください"; exit 1; }
+          code() { curl -s -o /dev/null -m 90 -w '%{http_code}' "$1" || true; }
+
+          # 一時的な遅れで立て直さないよう、3回続けて返事が無いときだけ進む
+          if [ "$FORCE" != true ]; then
+            for i in 1 2 3; do
+              c=$(code "$MIRIN_URL")
+              [ "$c" = 200 ] && { echo "動いています"; exit 0; }
+              echo "返事がありません（$i回目、$c）"
+              [ "$i" = 3 ] || sleep "${WAIT:-40}"
+            done
+            # Render 側の障害などで直らないときに、立て直しをくり返さない
+            n=$(gh run list --workflow mirin-watch.yml --status failure --limit 20 --json createdAt \
+              --jq '[.[] | select(.createdAt | fromdate > now - 21600)] | length') || n=0  # 数えられなくても、立て直しは行う
+            [ "${n:-0}" -lt 3 ] || { echo "::error::6時間で3回直せなかったため、立て直しを休みます。Render の画面を確かめてください"; exit 1; }
+          fi
+
+          c=$(code "$HOOK")
+          case "$c" in
+            2??) echo "::warning::みりんの立て直しを始めました" ;;
+            *) echo "::error::立て直しを頼めませんでした（$c）。Deploy Hook のURLを確かめてください"; exit 1 ;;
+          esac
+          sleep "${BOOT:-150}"
+          for i in $(seq 12); do
+            [ "$(code "$MIRIN_URL")" = 200 ] && { echo "::notice::みりんが返事をしています"; exit 0; }
+            sleep "${WAIT:-40}"
+          done
+          echo "::error::立て直しましたが、まだ返事がありません"
+          exit 1
